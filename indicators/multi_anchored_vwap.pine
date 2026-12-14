@@ -1,0 +1,487 @@
+//@version=6
+// Multi Anchored VWAP
+// Up to 10 VWAPs anchored to pasted date/times, with optional end times,
+// standard deviation bands, timeframe visibility filter and cross/touch alerts.
+indicator("Multi Anchored VWAP", "MAVWAP", overlay = true, max_labels_count = 50)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Global settings
+// ═════════════════════════════════════════════════════════════════════════════
+G_SET   = "Settings"
+G_VIS   = "Visibility"
+G_BAND  = "Bands"
+G_ALERT = "Alerts"
+
+string tzIn   = input.string("UTC", "Timezone of pasted times", options = ["UTC", "America/New_York", "America/Chicago", "America/Los_Angeles", "America/Sao_Paulo", "Europe/London", "Europe/Berlin", "Europe/Athens", "Europe/Moscow", "Asia/Dubai", "Asia/Kolkata", "Asia/Singapore", "Asia/Hong_Kong", "Asia/Tokyo", "Australia/Sydney"], group = G_SET, display = display.none, tooltip = "Every anchor and end time is read in this timezone. Region names follow daylight saving automatically, so a January and a July time in New York time are both converted correctly.")
+float  src    = input.source(hlc3, "Price source", group = G_SET, display = display.none)
+string calcMd = input.string("Precise", "Calculation mode", options = ["Precise", "Fast"], group = G_SET, display = display.none, tooltip = "Precise: builds every VWAP from intrabar data, so the anchor bar only counts volume from the anchor time onward and each chart bar is summed from its intrabars. Where intrabar data does not reach back far enough, that VWAP falls back to chart bars and its label gets a '~' prefix.\n\nFast: chart bars only. On the anchor bar, volume is weighted by the share of the bar that comes after the anchor time.")
+string itfIn  = input.timeframe("1", "Intrabar timeframe", group = G_SET, display = display.none, tooltip = "Used by Precise mode. Lower is more accurate but covers less history: TradingView caps intrabar requests at 100K bars on non-professional plans (about 69 days of 1m data). Ignored when the chart timeframe is already at or below this.")
+
+bool   limitTf  = input.bool(false, "Only show on timeframes", group = G_VIS, inline = "tf", display = display.none)
+string minTf    = input.timeframe("1", "from", group = G_VIS, inline = "tf", display = display.none)
+string maxTf    = input.timeframe("1D", "to", group = G_VIS, inline = "tf", display = display.none, tooltip = "Hides lines, bands and labels outside this range. Alerts keep working on every timeframe.")
+bool   showLbl  = input.bool(true, "Labels", group = G_VIS, inline = "lb", display = display.none)
+bool   showPx   = input.bool(true, "Price in label", group = G_VIS, inline = "lb", display = display.none)
+
+float  bandMult = input.float(1.0, "Band multiplier (σ)", minval = 0.1, step = 0.1, group = G_BAND, display = display.none)
+bool   bandFill = input.bool(true, "Fill", group = G_BAND, inline = "bf", display = display.none)
+int    fillTr   = input.int(92, "Transparency", minval = 0, maxval = 100, group = G_BAND, inline = "bf", display = display.none)
+
+string alertMode = input.string("Both", "Alert on", options = ["Cross", "Touch", "Both"], group = G_ALERT, display = display.none, tooltip = "Create ONE TradingView alert on this indicator with the condition 'Any alert() function call'. It covers all enabled VWAPs.")
+float  touchPct  = input.float(0.10, "Touch distance %", minval = 0.0, step = 0.05, group = G_ALERT, display = display.none, tooltip = "A touch fires when the bar's high/low range enters VWAP ± this percentage. It fires once on entry and stays quiet until price leaves the zone and comes back.")
+string crossTim  = input.string("Bar close", "Cross timing", options = ["Bar close", "Intrabar"], group = G_ALERT, display = display.none)
+string touchTim  = input.string("Intrabar", "Touch timing", options = ["Bar close", "Intrabar"], group = G_ALERT, display = display.none)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Slot inputs
+// ═════════════════════════════════════════════════════════════════════════════
+// ── VWAP 1
+bool   on1   = input.bool(false, "On", group = "VWAP 1", inline = "1a", display = display.none)
+string nm1   = input.string("VWAP 1", "Label", group = "VWAP 1", inline = "1a", display = display.none)
+color  col1  = input.color(#2962FF, "", group = "VWAP 1", inline = "1a", display = display.none)
+string anc1  = input.string("", "Anchor", group = "VWAP 1", inline = "1b", display = display.none)
+string end1  = input.string("", "End", group = "VWAP 1", inline = "1b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w1    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 1", inline = "1c", display = display.none)
+string ls1   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 1", inline = "1c", display = display.none)
+bool   bd1   = input.bool(false, "Bands", group = "VWAP 1", inline = "1c", display = display.none)
+
+// ── VWAP 2
+bool   on2   = input.bool(false, "On", group = "VWAP 2", inline = "2a", display = display.none)
+string nm2   = input.string("VWAP 2", "Label", group = "VWAP 2", inline = "2a", display = display.none)
+color  col2  = input.color(#FF6D00, "", group = "VWAP 2", inline = "2a", display = display.none)
+string anc2  = input.string("", "Anchor", group = "VWAP 2", inline = "2b", display = display.none)
+string end2  = input.string("", "End", group = "VWAP 2", inline = "2b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w2    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 2", inline = "2c", display = display.none)
+string ls2   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 2", inline = "2c", display = display.none)
+bool   bd2   = input.bool(false, "Bands", group = "VWAP 2", inline = "2c", display = display.none)
+
+// ── VWAP 3
+bool   on3   = input.bool(false, "On", group = "VWAP 3", inline = "3a", display = display.none)
+string nm3   = input.string("VWAP 3", "Label", group = "VWAP 3", inline = "3a", display = display.none)
+color  col3  = input.color(#00C853, "", group = "VWAP 3", inline = "3a", display = display.none)
+string anc3  = input.string("", "Anchor", group = "VWAP 3", inline = "3b", display = display.none)
+string end3  = input.string("", "End", group = "VWAP 3", inline = "3b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w3    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 3", inline = "3c", display = display.none)
+string ls3   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 3", inline = "3c", display = display.none)
+bool   bd3   = input.bool(false, "Bands", group = "VWAP 3", inline = "3c", display = display.none)
+
+// ── VWAP 4
+bool   on4   = input.bool(false, "On", group = "VWAP 4", inline = "4a", display = display.none)
+string nm4   = input.string("VWAP 4", "Label", group = "VWAP 4", inline = "4a", display = display.none)
+color  col4  = input.color(#D50000, "", group = "VWAP 4", inline = "4a", display = display.none)
+string anc4  = input.string("", "Anchor", group = "VWAP 4", inline = "4b", display = display.none)
+string end4  = input.string("", "End", group = "VWAP 4", inline = "4b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w4    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 4", inline = "4c", display = display.none)
+string ls4   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 4", inline = "4c", display = display.none)
+bool   bd4   = input.bool(false, "Bands", group = "VWAP 4", inline = "4c", display = display.none)
+
+// ── VWAP 5
+bool   on5   = input.bool(false, "On", group = "VWAP 5", inline = "5a", display = display.none)
+string nm5   = input.string("VWAP 5", "Label", group = "VWAP 5", inline = "5a", display = display.none)
+color  col5  = input.color(#AA00FF, "", group = "VWAP 5", inline = "5a", display = display.none)
+string anc5  = input.string("", "Anchor", group = "VWAP 5", inline = "5b", display = display.none)
+string end5  = input.string("", "End", group = "VWAP 5", inline = "5b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w5    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 5", inline = "5c", display = display.none)
+string ls5   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 5", inline = "5c", display = display.none)
+bool   bd5   = input.bool(false, "Bands", group = "VWAP 5", inline = "5c", display = display.none)
+
+// ── VWAP 6
+bool   on6   = input.bool(false, "On", group = "VWAP 6", inline = "6a", display = display.none)
+string nm6   = input.string("VWAP 6", "Label", group = "VWAP 6", inline = "6a", display = display.none)
+color  col6  = input.color(#00BFA5, "", group = "VWAP 6", inline = "6a", display = display.none)
+string anc6  = input.string("", "Anchor", group = "VWAP 6", inline = "6b", display = display.none)
+string end6  = input.string("", "End", group = "VWAP 6", inline = "6b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w6    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 6", inline = "6c", display = display.none)
+string ls6   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 6", inline = "6c", display = display.none)
+bool   bd6   = input.bool(false, "Bands", group = "VWAP 6", inline = "6c", display = display.none)
+
+// ── VWAP 7
+bool   on7   = input.bool(false, "On", group = "VWAP 7", inline = "7a", display = display.none)
+string nm7   = input.string("VWAP 7", "Label", group = "VWAP 7", inline = "7a", display = display.none)
+color  col7  = input.color(#FFD600, "", group = "VWAP 7", inline = "7a", display = display.none)
+string anc7  = input.string("", "Anchor", group = "VWAP 7", inline = "7b", display = display.none)
+string end7  = input.string("", "End", group = "VWAP 7", inline = "7b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w7    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 7", inline = "7c", display = display.none)
+string ls7   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 7", inline = "7c", display = display.none)
+bool   bd7   = input.bool(false, "Bands", group = "VWAP 7", inline = "7c", display = display.none)
+
+// ── VWAP 8
+bool   on8   = input.bool(false, "On", group = "VWAP 8", inline = "8a", display = display.none)
+string nm8   = input.string("VWAP 8", "Label", group = "VWAP 8", inline = "8a", display = display.none)
+color  col8  = input.color(#F06292, "", group = "VWAP 8", inline = "8a", display = display.none)
+string anc8  = input.string("", "Anchor", group = "VWAP 8", inline = "8b", display = display.none)
+string end8  = input.string("", "End", group = "VWAP 8", inline = "8b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w8    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 8", inline = "8c", display = display.none)
+string ls8   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 8", inline = "8c", display = display.none)
+bool   bd8   = input.bool(false, "Bands", group = "VWAP 8", inline = "8c", display = display.none)
+
+// ── VWAP 9
+bool   on9   = input.bool(false, "On", group = "VWAP 9", inline = "9a", display = display.none)
+string nm9   = input.string("VWAP 9", "Label", group = "VWAP 9", inline = "9a", display = display.none)
+color  col9  = input.color(#00B8D4, "", group = "VWAP 9", inline = "9a", display = display.none)
+string anc9  = input.string("", "Anchor", group = "VWAP 9", inline = "9b", display = display.none)
+string end9  = input.string("", "End", group = "VWAP 9", inline = "9b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w9    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 9", inline = "9c", display = display.none)
+string ls9   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 9", inline = "9c", display = display.none)
+bool   bd9   = input.bool(false, "Bands", group = "VWAP 9", inline = "9c", display = display.none)
+
+// ── VWAP 10
+bool   on10   = input.bool(false, "On", group = "VWAP 10", inline = "10a", display = display.none)
+string nm10   = input.string("VWAP 10", "Label", group = "VWAP 10", inline = "10a", display = display.none)
+color  col10  = input.color(#9E9E9E, "", group = "VWAP 10", inline = "10a", display = display.none)
+string anc10  = input.string("", "Anchor", group = "VWAP 10", inline = "10b", display = display.none)
+string end10  = input.string("", "End", group = "VWAP 10", inline = "10b", display = display.none, tooltip = "Format: YYYY-MM-DD HH:MM, e.g. 2024-03-12 08:30. Leave End blank to run to the present.")
+int    w10    = input.int(2, "Width", minval = 1, maxval = 4, group = "VWAP 10", inline = "10c", display = display.none)
+string ls10   = input.string("Solid", "Style", options = ["Solid", "Dashed", "Dotted"], group = "VWAP 10", inline = "10c", display = display.none)
+bool   bd10   = input.bool(false, "Bands", group = "VWAP 10", inline = "10c", display = display.none)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Helpers
+// ═════════════════════════════════════════════════════════════════════════════
+int EMPTY   = -1
+int INVALID = -2
+
+// Parses "YYYY-MM-DD HH:MM" in timezone `tz`.
+// Returns a UNIX ms timestamp, EMPTY for a blank field or INVALID for bad input.
+parseDT(string s, string tz) =>
+    int result = EMPTY
+    string compact = str.replace_all(s, " ", "")
+    if str.length(compact) > 0
+        result := INVALID
+        string m = str.match(s, "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}")
+        if m != "" and str.length(compact) == 15
+            array<string> dt = str.split(m, " ")
+            array<string> d  = str.split(dt.get(0), "-")
+            array<string> hm = str.split(dt.get(1), ":")
+            int y  = int(str.tonumber(d.get(0)))
+            int mo = int(str.tonumber(d.get(1)))
+            int dd = int(str.tonumber(d.get(2)))
+            int hh = int(str.tonumber(hm.get(0)))
+            int mi = int(str.tonumber(hm.get(1)))
+            if mo >= 1 and mo <= 12 and dd >= 1 and dd <= 31 and hh <= 23 and mi <= 59
+                int cand = timestamp(tz, y, mo, dd, hh, mi, 0)
+                // Rejects dates that roll over, e.g. 2024-02-30.
+                if year(cand, tz) == y and month(cand, tz) == mo and dayofmonth(cand, tz) == dd
+                    result := cand
+    result
+
+// Sums price*volume, volume and price²*volume over intrabars with fromT <= open time < toT.
+sumRange(array<int> ts, array<float> ps, array<float> vs, int fromT, int toT) =>
+    float pv  = 0.0
+    float v   = 0.0
+    float p2v = 0.0
+    int n = ts.size()
+    if n > 0
+        for i = 0 to n - 1
+            int t = ts.get(i)
+            if t >= fromT and t < toT
+                float p   = ps.get(i)
+                float vol = vs.get(i)
+                if not na(p) and not na(vol)
+                    pv  += p * vol
+                    v   += vol
+                    p2v += p * p * vol
+    [pv, v, p2v]
+
+joinLines(string a, string b) =>
+    a == "" ? b : b == "" ? a : a + "\n" + b
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Bar data (shared by all slots)
+// ═════════════════════════════════════════════════════════════════════════════
+var int   firstBarTime = time
+var float cumVol       = 0.0
+cumVol += nz(volume)
+
+int    chartSec  = timeframe.in_seconds()
+int    itfSec    = timeframe.in_seconds(itfIn)
+bool   isPrecise = calcMd == "Precise"
+bool   wantIntra = isPrecise and chartSec > itfSec
+string reqTf     = wantIntra ? itfIn : timeframe.period
+
+[iT, iP, iV] = request.security_lower_tf(syminfo.tickerid, reqTf, [time, src, nz(volume)], ignore_invalid_timeframe = true)
+bool haveIntra = wantIntra and iT.size() > 0
+
+int barEnd = na(time_close) ? time + chartSec * 1000 : time_close
+
+// Whole-bar sums: from intrabars when available, otherwise from the chart bar.
+float barPV  = nz(src) * nz(volume)
+float barV   = nz(volume)
+float barP2V = nz(src) * nz(src) * nz(volume)
+if haveIntra
+    [a, b, c] = sumRange(iT, iP, iV, time, barEnd)
+    barPV  := a
+    barV   := b
+    barP2V := c
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Per-slot VWAP calculation. Each call site keeps its own `var` state.
+// Returns [vwap, upperBand, lowerBand, isApprox, lastBarIndex, lastVwap].
+// ═════════════════════════════════════════════════════════════════════════════
+calcSlot(bool live, int aT, int eT) =>
+    var float sPV     = 0.0
+    var float sV      = 0.0
+    var float sP2V    = 0.0
+    var bool  started = false
+    var bool  ended   = false
+    var bool  approx  = false
+    var int   lastIdx = na
+    var float lastVal = na
+    float vw = na
+    float up = na
+    float lo = na
+    if live and not ended
+        if not na(eT) and time >= eT
+            ended := true
+        else if started or (barEnd > aT and aT <= timenow)
+            bool partStart = not started and aT > time
+            bool partEnd   = not na(eT) and eT < barEnd
+            float pv  = barPV
+            float v   = barV
+            float p2v = barP2V
+            if partStart or partEnd
+                int fromT = partStart ? aT : time
+                int toT   = partEnd ? eT : barEnd
+                if haveIntra
+                    [a, b, c] = sumRange(iT, iP, iV, fromT, toT)
+                    pv  := a
+                    v   := b
+                    p2v := c
+                else
+                    float frac = barEnd > time ? float(toT - fromT) / float(barEnd - time) : 1.0
+                    pv  := barPV * frac
+                    v   := barV * frac
+                    p2v := barP2V * frac
+                    if isPrecise
+                        approx := true
+            else if wantIntra and not haveIntra
+                approx := true
+            sPV  += pv
+            sV   += v
+            sP2V += p2v
+            started := true
+            if sV > 0
+                vw := sPV / sV
+                float sd = math.sqrt(math.max(sP2V / sV - vw * vw, 0.0))
+                up := vw + bandMult * sd
+                lo := vw - bandMult * sd
+                lastIdx := bar_index
+                lastVal := vw
+            if partEnd
+                ended := true
+    [vw, up, lo, approx, lastIdx, lastVal]
+
+// Error text for one slot, empty string if the slot is fine or disabled.
+slotErr(int n, bool on, string name, int a, int e, string aStr, string eStr) =>
+    string msg = ""
+    if on
+        string tag = "VWAP " + str.tostring(n) + " (" + name + "): "
+        if a == EMPTY
+            msg := tag + "anchor is empty"
+        else if a == INVALID
+            msg := tag + "invalid anchor '" + aStr + "', use YYYY-MM-DD HH:MM"
+        else if e == INVALID
+            msg := tag + "invalid end '" + eStr + "', use YYYY-MM-DD HH:MM or leave it blank"
+        else if e >= 0 and e <= a
+            msg := tag + "end is not after the anchor"
+        else if a < firstBarTime
+            msg := tag + "anchor is before the first loaded bar (" + str.format_time(firstBarTime, "yyyy-MM-dd HH:mm", tzIn) + "), try a higher timeframe"
+    msg
+
+// Recreates one slot's label at the last point of its line.
+updLabel(label old, bool show, int idx, float val, string name, color col, bool approx) =>
+    label.delete(old)
+    label res = na
+    if show and not na(idx) and not na(val)
+        string txt = (approx ? "~" : "") + name + (showPx ? "  " + str.tostring(val, format.mintick) : "")
+        res := label.new(idx, val, txt, color = color.new(col, 85), textcolor = col, style = label.style_label_left, size = size.small)
+    res
+
+string crossFreq = crossTim == "Intrabar" ? alert.freq_once_per_bar : alert.freq_once_per_bar_close
+string touchFreq = touchTim == "Intrabar" ? alert.freq_once_per_bar : alert.freq_once_per_bar_close
+bool   doCross   = alertMode != "Touch"
+bool   doTouch   = alertMode != "Cross"
+
+// Cross and touch alerts for one slot. Called on every bar so history stays consistent.
+checkAlerts(float v, string name) =>
+    bool  hasPrev = not na(v) and not na(v[1])
+    bool  crossUp = hasPrev and close > v and close[1] <= v[1]
+    bool  crossDn = hasPrev and close < v and close[1] >= v[1]
+    float zone    = na(v) ? na : v * touchPct / 100.0
+    bool  inZone  = not na(v) and high >= v - zone and low <= v + zone
+    bool  touched = hasPrev and inZone and not inZone[1]
+    string px     = na(v) ? "" : str.tostring(v, format.mintick)
+    if doCross and crossUp
+        alert(syminfo.ticker + ": price crossed ABOVE " + name + " AVWAP (" + px + ")", crossFreq)
+    if doCross and crossDn
+        alert(syminfo.ticker + ": price crossed BELOW " + name + " AVWAP (" + px + ")", crossFreq)
+    if doTouch and touched
+        alert(syminfo.ticker + ": price touched " + name + " AVWAP (" + px + ")", touchFreq)
+
+bool showTf = not limitTf or (chartSec >= timeframe.in_seconds(minTf) and chartSec <= timeframe.in_seconds(maxTf))
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Slots
+// ═════════════════════════════════════════════════════════════════════════════
+// ── VWAP 1
+var int a1 = parseDT(anc1, tzIn)
+var int e1 = parseDT(end1, tzIn)
+bool live1 = on1 and a1 >= firstBarTime and (e1 == EMPTY or e1 > a1)
+[v1, u1, l1, ap1, li1, lv1] = calcSlot(live1, a1, e1 >= 0 ? e1 : int(na))
+checkAlerts(v1, nm1)
+pv1 = plot(showTf ? v1 : na, "VWAP 1", col1, w1, linestyle = ls1 == "Dashed" ? plot.linestyle_dashed : ls1 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu1 = plot(showTf and bd1 ? u1 : na, "VWAP 1 upper", color.new(col1, 40), 1, display = display.pane + display.data_window)
+pl1 = plot(showTf and bd1 ? l1 : na, "VWAP 1 lower", color.new(col1, 40), 1, display = display.pane + display.data_window)
+fill(pu1, pl1, color = bandFill ? color.new(col1, fillTr) : na)
+var label lb1 = na
+if barstate.islast
+    lb1 := updLabel(lb1, showTf and showLbl and live1, li1, lv1, nm1, col1, ap1)
+
+// ── VWAP 2
+var int a2 = parseDT(anc2, tzIn)
+var int e2 = parseDT(end2, tzIn)
+bool live2 = on2 and a2 >= firstBarTime and (e2 == EMPTY or e2 > a2)
+[v2, u2, l2, ap2, li2, lv2] = calcSlot(live2, a2, e2 >= 0 ? e2 : int(na))
+checkAlerts(v2, nm2)
+pv2 = plot(showTf ? v2 : na, "VWAP 2", col2, w2, linestyle = ls2 == "Dashed" ? plot.linestyle_dashed : ls2 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu2 = plot(showTf and bd2 ? u2 : na, "VWAP 2 upper", color.new(col2, 40), 1, display = display.pane + display.data_window)
+pl2 = plot(showTf and bd2 ? l2 : na, "VWAP 2 lower", color.new(col2, 40), 1, display = display.pane + display.data_window)
+fill(pu2, pl2, color = bandFill ? color.new(col2, fillTr) : na)
+var label lb2 = na
+if barstate.islast
+    lb2 := updLabel(lb2, showTf and showLbl and live2, li2, lv2, nm2, col2, ap2)
+
+// ── VWAP 3
+var int a3 = parseDT(anc3, tzIn)
+var int e3 = parseDT(end3, tzIn)
+bool live3 = on3 and a3 >= firstBarTime and (e3 == EMPTY or e3 > a3)
+[v3, u3, l3, ap3, li3, lv3] = calcSlot(live3, a3, e3 >= 0 ? e3 : int(na))
+checkAlerts(v3, nm3)
+pv3 = plot(showTf ? v3 : na, "VWAP 3", col3, w3, linestyle = ls3 == "Dashed" ? plot.linestyle_dashed : ls3 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu3 = plot(showTf and bd3 ? u3 : na, "VWAP 3 upper", color.new(col3, 40), 1, display = display.pane + display.data_window)
+pl3 = plot(showTf and bd3 ? l3 : na, "VWAP 3 lower", color.new(col3, 40), 1, display = display.pane + display.data_window)
+fill(pu3, pl3, color = bandFill ? color.new(col3, fillTr) : na)
+var label lb3 = na
+if barstate.islast
+    lb3 := updLabel(lb3, showTf and showLbl and live3, li3, lv3, nm3, col3, ap3)
+
+// ── VWAP 4
+var int a4 = parseDT(anc4, tzIn)
+var int e4 = parseDT(end4, tzIn)
+bool live4 = on4 and a4 >= firstBarTime and (e4 == EMPTY or e4 > a4)
+[v4, u4, l4, ap4, li4, lv4] = calcSlot(live4, a4, e4 >= 0 ? e4 : int(na))
+checkAlerts(v4, nm4)
+pv4 = plot(showTf ? v4 : na, "VWAP 4", col4, w4, linestyle = ls4 == "Dashed" ? plot.linestyle_dashed : ls4 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu4 = plot(showTf and bd4 ? u4 : na, "VWAP 4 upper", color.new(col4, 40), 1, display = display.pane + display.data_window)
+pl4 = plot(showTf and bd4 ? l4 : na, "VWAP 4 lower", color.new(col4, 40), 1, display = display.pane + display.data_window)
+fill(pu4, pl4, color = bandFill ? color.new(col4, fillTr) : na)
+var label lb4 = na
+if barstate.islast
+    lb4 := updLabel(lb4, showTf and showLbl and live4, li4, lv4, nm4, col4, ap4)
+
+// ── VWAP 5
+var int a5 = parseDT(anc5, tzIn)
+var int e5 = parseDT(end5, tzIn)
+bool live5 = on5 and a5 >= firstBarTime and (e5 == EMPTY or e5 > a5)
+[v5, u5, l5, ap5, li5, lv5] = calcSlot(live5, a5, e5 >= 0 ? e5 : int(na))
+checkAlerts(v5, nm5)
+pv5 = plot(showTf ? v5 : na, "VWAP 5", col5, w5, linestyle = ls5 == "Dashed" ? plot.linestyle_dashed : ls5 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu5 = plot(showTf and bd5 ? u5 : na, "VWAP 5 upper", color.new(col5, 40), 1, display = display.pane + display.data_window)
+pl5 = plot(showTf and bd5 ? l5 : na, "VWAP 5 lower", color.new(col5, 40), 1, display = display.pane + display.data_window)
+fill(pu5, pl5, color = bandFill ? color.new(col5, fillTr) : na)
+var label lb5 = na
+if barstate.islast
+    lb5 := updLabel(lb5, showTf and showLbl and live5, li5, lv5, nm5, col5, ap5)
+
+// ── VWAP 6
+var int a6 = parseDT(anc6, tzIn)
+var int e6 = parseDT(end6, tzIn)
+bool live6 = on6 and a6 >= firstBarTime and (e6 == EMPTY or e6 > a6)
+[v6, u6, l6, ap6, li6, lv6] = calcSlot(live6, a6, e6 >= 0 ? e6 : int(na))
+checkAlerts(v6, nm6)
+pv6 = plot(showTf ? v6 : na, "VWAP 6", col6, w6, linestyle = ls6 == "Dashed" ? plot.linestyle_dashed : ls6 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu6 = plot(showTf and bd6 ? u6 : na, "VWAP 6 upper", color.new(col6, 40), 1, display = display.pane + display.data_window)
+pl6 = plot(showTf and bd6 ? l6 : na, "VWAP 6 lower", color.new(col6, 40), 1, display = display.pane + display.data_window)
+fill(pu6, pl6, color = bandFill ? color.new(col6, fillTr) : na)
+var label lb6 = na
+if barstate.islast
+    lb6 := updLabel(lb6, showTf and showLbl and live6, li6, lv6, nm6, col6, ap6)
+
+// ── VWAP 7
+var int a7 = parseDT(anc7, tzIn)
+var int e7 = parseDT(end7, tzIn)
+bool live7 = on7 and a7 >= firstBarTime and (e7 == EMPTY or e7 > a7)
+[v7, u7, l7, ap7, li7, lv7] = calcSlot(live7, a7, e7 >= 0 ? e7 : int(na))
+checkAlerts(v7, nm7)
+pv7 = plot(showTf ? v7 : na, "VWAP 7", col7, w7, linestyle = ls7 == "Dashed" ? plot.linestyle_dashed : ls7 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu7 = plot(showTf and bd7 ? u7 : na, "VWAP 7 upper", color.new(col7, 40), 1, display = display.pane + display.data_window)
+pl7 = plot(showTf and bd7 ? l7 : na, "VWAP 7 lower", color.new(col7, 40), 1, display = display.pane + display.data_window)
+fill(pu7, pl7, color = bandFill ? color.new(col7, fillTr) : na)
+var label lb7 = na
+if barstate.islast
+    lb7 := updLabel(lb7, showTf and showLbl and live7, li7, lv7, nm7, col7, ap7)
+
+// ── VWAP 8
+var int a8 = parseDT(anc8, tzIn)
+var int e8 = parseDT(end8, tzIn)
+bool live8 = on8 and a8 >= firstBarTime and (e8 == EMPTY or e8 > a8)
+[v8, u8, l8, ap8, li8, lv8] = calcSlot(live8, a8, e8 >= 0 ? e8 : int(na))
+checkAlerts(v8, nm8)
+pv8 = plot(showTf ? v8 : na, "VWAP 8", col8, w8, linestyle = ls8 == "Dashed" ? plot.linestyle_dashed : ls8 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu8 = plot(showTf and bd8 ? u8 : na, "VWAP 8 upper", color.new(col8, 40), 1, display = display.pane + display.data_window)
+pl8 = plot(showTf and bd8 ? l8 : na, "VWAP 8 lower", color.new(col8, 40), 1, display = display.pane + display.data_window)
+fill(pu8, pl8, color = bandFill ? color.new(col8, fillTr) : na)
+var label lb8 = na
+if barstate.islast
+    lb8 := updLabel(lb8, showTf and showLbl and live8, li8, lv8, nm8, col8, ap8)
+
+// ── VWAP 9
+var int a9 = parseDT(anc9, tzIn)
+var int e9 = parseDT(end9, tzIn)
+bool live9 = on9 and a9 >= firstBarTime and (e9 == EMPTY or e9 > a9)
+[v9, u9, l9, ap9, li9, lv9] = calcSlot(live9, a9, e9 >= 0 ? e9 : int(na))
+checkAlerts(v9, nm9)
+pv9 = plot(showTf ? v9 : na, "VWAP 9", col9, w9, linestyle = ls9 == "Dashed" ? plot.linestyle_dashed : ls9 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu9 = plot(showTf and bd9 ? u9 : na, "VWAP 9 upper", color.new(col9, 40), 1, display = display.pane + display.data_window)
+pl9 = plot(showTf and bd9 ? l9 : na, "VWAP 9 lower", color.new(col9, 40), 1, display = display.pane + display.data_window)
+fill(pu9, pl9, color = bandFill ? color.new(col9, fillTr) : na)
+var label lb9 = na
+if barstate.islast
+    lb9 := updLabel(lb9, showTf and showLbl and live9, li9, lv9, nm9, col9, ap9)
+
+// ── VWAP 10
+var int a10 = parseDT(anc10, tzIn)
+var int e10 = parseDT(end10, tzIn)
+bool live10 = on10 and a10 >= firstBarTime and (e10 == EMPTY or e10 > a10)
+[v10, u10, l10, ap10, li10, lv10] = calcSlot(live10, a10, e10 >= 0 ? e10 : int(na))
+checkAlerts(v10, nm10)
+pv10 = plot(showTf ? v10 : na, "VWAP 10", col10, w10, linestyle = ls10 == "Dashed" ? plot.linestyle_dashed : ls10 == "Dotted" ? plot.linestyle_dotted : plot.linestyle_solid, display = display.pane + display.data_window + display.price_scale)
+pu10 = plot(showTf and bd10 ? u10 : na, "VWAP 10 upper", color.new(col10, 40), 1, display = display.pane + display.data_window)
+pl10 = plot(showTf and bd10 ? l10 : na, "VWAP 10 lower", color.new(col10, 40), 1, display = display.pane + display.data_window)
+fill(pu10, pl10, color = bandFill ? color.new(col10, fillTr) : na)
+var label lb10 = na
+if barstate.islast
+    lb10 := updLabel(lb10, showTf and showLbl and live10, li10, lv10, nm10, col10, ap10)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Error box
+// ═════════════════════════════════════════════════════════════════════════════
+var table errTbl = table.new(position.top_right, 1, 1)
+if barstate.islast
+    string errs = ""
+    errs := joinLines(errs, slotErr(1, on1, nm1, a1, e1, anc1, end1))
+    errs := joinLines(errs, slotErr(2, on2, nm2, a2, e2, anc2, end2))
+    errs := joinLines(errs, slotErr(3, on3, nm3, a3, e3, anc3, end3))
+    errs := joinLines(errs, slotErr(4, on4, nm4, a4, e4, anc4, end4))
+    errs := joinLines(errs, slotErr(5, on5, nm5, a5, e5, anc5, end5))
+    errs := joinLines(errs, slotErr(6, on6, nm6, a6, e6, anc6, end6))
+    errs := joinLines(errs, slotErr(7, on7, nm7, a7, e7, anc7, end7))
+    errs := joinLines(errs, slotErr(8, on8, nm8, a8, e8, anc8, end8))
+    errs := joinLines(errs, slotErr(9, on9, nm9, a9, e9, anc9, end9))
+    errs := joinLines(errs, slotErr(10, on10, nm10, a10, e10, anc10, end10))
+    if cumVol == 0
+        errs := joinLines(errs, "This symbol has no volume data, VWAP cannot be calculated")
+    if errs != ""
+        table.cell(errTbl, 0, 0, "Multi Anchored VWAP\n" + errs, text_color = color.white, bgcolor = color.new(color.red, 0), text_halign = text.align_left, text_size = size.small)
+    else
+        table.clear(errTbl, 0, 0)
